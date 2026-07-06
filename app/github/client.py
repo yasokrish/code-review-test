@@ -12,6 +12,7 @@ from app.github.exceptions import (
 )
 from app.models.config import Settings
 from app.models.github import ChangedFile, PullRequest
+from app.models.repository import RepositoryConfig
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -21,21 +22,50 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 class GitHubClient:
-    def __init__(self, settings: Settings, max_retries: int = 3):
-        self.settings = settings
+    def __init__(self, owner: str, repository: str, token: str, max_retries: int = 3):
+        self.owner = owner
+        self.repository = repository
+        self.token = token
         self.max_retries = max_retries
         self._session = requests.Session()
         self._session.headers.update(
             {
-                "Authorization": f"Bearer {settings.github_token}",
+                "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             }
         )
 
+    @classmethod
+    def from_config(cls, config: RepositoryConfig, max_retries: int = 3) -> "GitHubClient":
+        return cls(
+            owner=config.owner,
+            repository=config.repository,
+            token=config.github_token,
+            max_retries=max_retries,
+        )
+
+    @classmethod
+    def from_settings(cls, settings: Settings, max_retries: int = 3) -> "GitHubClient":
+        if not settings.has_github_env_config():
+            raise GitHubAuthError(
+                "GitHub not configured in environment",
+                status_code=503,
+            )
+        return cls(
+            owner=settings.github_owner,  # type: ignore[arg-type]
+            repository=settings.github_repository,  # type: ignore[arg-type]
+            token=settings.github_token,  # type: ignore[arg-type]
+            max_retries=max_retries,
+        )
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.repository}"
+
     @property
     def _repo_url(self) -> str:
-        return f"{GITHUB_API_BASE}/repos/{self.settings.github_owner}/{self.settings.github_repository}"
+        return f"{GITHUB_API_BASE}/repos/{self.owner}/{self.repository}"
 
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:
         last_error: Exception | None = None
@@ -93,13 +123,18 @@ class GitHubClient:
         self._request("GET", f"{GITHUB_API_BASE}/rate_limit")
         return True
 
+    def validate_repository_access(self) -> dict[str, Any]:
+        """Verify token can access the configured repository."""
+        logger.info("Validating access to repository %s", self.full_name)
+        return self._request("GET", self._repo_url)
+
     def list_open_pull_requests(self) -> list[PullRequest]:
-        logger.info("Fetching open pull requests for %s/%s", self.settings.github_owner, self.settings.github_repository)
+        logger.info("Fetching open pull requests for %s", self.full_name)
         data = self._request("GET", f"{self._repo_url}/pulls", params={"state": "open"})
         return [PullRequest.from_api(pr) for pr in data]
 
     def get_pull_request(self, pr_number: int) -> PullRequest:
-        logger.info("Fetching pull request #%d", pr_number)
+        logger.info("Fetching pull request #%d for %s", pr_number, self.full_name)
         data = self._request("GET", f"{self._repo_url}/pulls/{pr_number}")
         return PullRequest.from_api(data)
 
