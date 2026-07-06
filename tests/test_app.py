@@ -111,9 +111,9 @@ def test_review_engine_parses_json():
     assert findings[0].severity == Severity.LOW
 
 
-@patch("app.api.dependencies.get_github_client")
 @patch("app.api.dependencies.get_ollama_client")
-def test_health_endpoint(mock_ollama, mock_github, client):
+@patch("app.api.routes.get_env_github_client")
+def test_health_endpoint_env_configured(mock_github, mock_ollama, client):
     mock_github.return_value.check_connection.return_value = True
     mock_ollama.return_value.check_health.return_value = {"models": [{"name": "mistral"}]}
     mock_ollama.return_value.is_model_available.return_value = True
@@ -123,12 +123,68 @@ def test_health_endpoint(mock_ollama, mock_github, client):
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "ok"
+    assert data["github"] == "ok"
 
 
-def test_review_pr_endpoint(client):
-    from unittest.mock import MagicMock
+@patch("app.api.routes.get_settings")
+@patch("app.api.dependencies.get_ollama_client")
+def test_health_endpoint_dynamic_mode(mock_ollama, mock_settings, client):
+    mock_settings.return_value.has_github_env_config.return_value = False
+    mock_ollama.return_value.check_health.return_value = {"models": [{"name": "mistral"}]}
+    mock_ollama.return_value.is_model_available.return_value = True
+    mock_ollama.return_value.model = "mistral"
 
-    from app.api.dependencies import get_review_workflow
+    response = client.get("/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["github"] == "dynamic"
+    assert data["status"] == "ok"
+
+
+@patch("app.api.routes.require_github_env_config")
+def test_repository_info_endpoint(mock_require, client):
+    from app.models.config import Settings
+
+    settings = Settings(
+        GITHUB_TOKEN="token",
+        GITHUB_OWNER="acme",
+        GITHUB_REPOSITORY="my-repo",
+    )
+    mock_require.return_value = settings
+
+    response = client.get("/repository/info")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["owner"] == "acme"
+    assert data["repository"] == "my-repo"
+    assert data["html_url"] == "https://github.com/acme/my-repo"
+
+
+@patch("app.api.routes.require_github_env_config")
+@patch("app.api.routes.get_env_github_client")
+def test_list_pull_requests_endpoint(mock_github, mock_require, client):
+    mock_github.return_value.list_open_pull_requests.return_value = [
+        PullRequest(
+            number=7,
+            title="Add feature",
+            state="open",
+            html_url="https://github.com/acme/repo/pull/7",
+            head_sha="abc",
+            user_login="dev",
+        )
+    ]
+
+    response = client.get("/pull-requests")
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data) == 1
+    assert data[0]["number"] == 7
+    assert data[0]["title"] == "Add feature"
+
+
+@patch("app.api.routes.get_env_review_workflow")
+@patch("app.api.routes.require_github_env_config")
+def test_review_pr_legacy_endpoint(mock_require, mock_get_workflow, client):
     from app.models.review import ReviewResult
 
     mock_workflow = MagicMock()
@@ -137,13 +193,129 @@ def test_review_pr_endpoint(client):
         summary="All good",
         github_review_id=100,
     )
-    client.app.dependency_overrides[get_review_workflow] = lambda: mock_workflow
+    mock_get_workflow.return_value = mock_workflow
 
     response = client.post("/review/pr/5")
     assert response.status_code == 200
     assert response.json()["pr_number"] == 5
 
-    client.app.dependency_overrides.clear()
+
+@patch("app.api.routes.create_github_client")
+def test_connect_repository_endpoint(mock_create_client, client):
+    mock_client = MagicMock()
+    mock_client.validate_repository_access.return_value = {"full_name": "acme/my-repo"}
+    mock_create_client.return_value = mock_client
+
+    response = client.post(
+        "/connect-repository",
+        json={
+            "owner": "acme",
+            "repository": "my-repo",
+            "github_token": "ghp_test",
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["repository"] == "acme/my-repo"
+
+
+@patch("app.api.routes.create_review_workflow")
+@patch("app.api.routes.create_github_client")
+def test_review_pr_with_config_endpoint(mock_create_client, mock_create_workflow, client):
+    from app.models.review import ReviewResult
+
+    mock_workflow = MagicMock()
+    mock_workflow.review_pull_request.return_value = ReviewResult(
+        pr_number=12,
+        summary="Review complete",
+    )
+    mock_create_workflow.return_value = mock_workflow
+
+    response = client.post(
+        "/review/pr",
+        json={
+            "owner": "microsoft",
+            "repository": "vscode",
+            "github_token": "ghp_test",
+            "pr_number": 12,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["pr_number"] == 12
+    mock_workflow.review_pull_request.assert_called_once_with(12)
+
+
+@patch("app.api.routes.create_github_client")
+def test_review_pr_dynamic_does_not_use_env_config(mock_create_client, client):
+    """POST /review/pr must use from_config credentials, never .env."""
+    from app.models.review import ReviewResult
+
+    mock_github = MagicMock()
+    mock_create_client.return_value = mock_github
+
+    with patch("app.api.routes.create_review_workflow") as mock_workflow_factory:
+        mock_workflow = MagicMock()
+        mock_workflow.review_pull_request.return_value = ReviewResult(
+            pr_number=1,
+            summary="done",
+        )
+        mock_workflow_factory.return_value = mock_workflow
+
+        response = client.post(
+            "/review/pr",
+            json={
+                "owner": "acme",
+                "repository": "app",
+                "github_token": "ghp_dynamic",
+                "pr_number": 1,
+            },
+        )
+
+    assert response.status_code == 200
+    mock_create_client.assert_called_once()
+    config_arg = mock_create_client.call_args[0][0]
+    assert config_arg.owner == "acme"
+    assert config_arg.repository == "app"
+    assert config_arg.github_token == "ghp_dynamic"
+    mock_workflow_factory.assert_called_once_with(mock_github)
+
+
+@patch("app.api.routes.create_github_client")
+def test_list_repository_pull_requests_endpoint(mock_create_client, client):
+    mock_client = MagicMock()
+    mock_client.list_open_pull_requests.return_value = [
+        PullRequest(
+            number=3,
+            title="Fix bug",
+            state="open",
+            html_url="https://github.com/acme/repo/pull/3",
+            head_sha="def",
+        )
+    ]
+    mock_create_client.return_value = mock_client
+
+    response = client.post(
+        "/repository/pull-requests",
+        json={
+            "owner": "acme",
+            "repository": "repo",
+            "github_token": "ghp_test",
+        },
+    )
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    assert response.json()[0]["number"] == 3
+
+
+@patch("app.api.routes.require_github_env_config")
+def test_legacy_pull_requests_503_when_env_missing(mock_require, client):
+    from app.github.exceptions import GitHubAuthError
+
+    mock_require.side_effect = GitHubAuthError("GitHub not configured in environment", status_code=503)
+
+    response = client.get("/pull-requests")
+    assert response.status_code == 503
 
 
 def test_webhook_invalid_signature(client):

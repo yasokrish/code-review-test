@@ -35,6 +35,8 @@ class ReviewWorkflow:
         files_skipped: list[str] = []
         all_findings = []
         summaries: list[str] = []
+        ollama_calls = 0
+        limit_notes: list[str] = []
 
         reviewable = [f for f in files if self._should_review_file(f.filename, f.patch)]
         skipped = [f for f in files if not self._should_review_file(f.filename, f.patch)]
@@ -44,27 +46,63 @@ class ReviewWorkflow:
             excess = reviewable[self.settings.max_files_per_pr :]
             reviewable = reviewable[: self.settings.max_files_per_pr]
             files_skipped.extend(f.filename for f in excess)
+            limit_notes.append(
+                f"Review limited to first {self.settings.max_files_per_pr} files."
+            )
             logger.warning("PR #%d has too many files; reviewing first %d", pr_number, self.settings.max_files_per_pr)
 
         for changed_file in reviewable:
+            if ollama_calls >= self.settings.max_ollama_calls_per_pr:
+                files_skipped.append(changed_file.filename)
+                continue
+
             if not changed_file.patch:
                 files_skipped.append(changed_file.filename)
                 continue
 
-            files_reviewed.append(changed_file.filename)
             chunks = chunk_patch(changed_file.patch, self.settings.max_diff_chars_per_chunk)
+            if len(chunks) > self.settings.max_chunks_per_file:
+                chunks = chunks[: self.settings.max_chunks_per_file]
+                limit_notes.append(
+                    f"{changed_file.filename}: reviewed first {self.settings.max_chunks_per_file} diff chunks."
+                )
 
-            for chunk in chunks:
+            file_had_review = False
+            for chunk_index, chunk in enumerate(chunks):
+                if ollama_calls >= self.settings.max_ollama_calls_per_pr:
+                    limit_notes.append(
+                        f"Stopped after {self.settings.max_ollama_calls_per_pr} AI analysis calls."
+                    )
+                    break
+
+                logger.info(
+                    "Analyzing PR #%d file %s chunk %d/%d (call %d/%d)",
+                    pr_number,
+                    changed_file.filename,
+                    chunk_index + 1,
+                    len(chunks),
+                    ollama_calls + 1,
+                    self.settings.max_ollama_calls_per_pr,
+                )
                 summary, findings = self.engine.analyze_chunk(
                     pr=pr,
                     filename=changed_file.filename,
                     file_status=changed_file.status,
                     patch=chunk,
                 )
+                ollama_calls += 1
                 summaries.append(summary)
                 all_findings.extend(findings)
+                file_had_review = True
+
+            if file_had_review:
+                files_reviewed.append(changed_file.filename)
+            else:
+                files_skipped.append(changed_file.filename)
 
         merged_summary = self.engine.merge_summaries(summaries)
+        if limit_notes:
+            merged_summary = f"{merged_summary} Note: {' '.join(limit_notes)}"
         if not files_reviewed:
             merged_summary = "No reviewable file changes found in this pull request."
 
@@ -85,7 +123,12 @@ class ReviewWorkflow:
 
         result.github_review_id = review_response.get("id")
         result.github_review_url = review_response.get("html_url")
-        logger.info("Review posted for PR #%d (review id: %s)", pr_number, result.github_review_id)
+        logger.info(
+            "Review posted for PR #%d (review id: %s, ollama_calls=%d)",
+            pr_number,
+            result.github_review_id,
+            ollama_calls,
+        )
         return result
 
     def review_repository(self) -> list[ReviewResult]:

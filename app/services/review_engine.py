@@ -11,45 +11,21 @@ from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-REVIEW_PROMPT_TEMPLATE = """You are a senior software engineer performing a professional code review.
+# Compact prompt — long templates cause phi3/mistral on CPU to exceed typical timeouts.
+REVIEW_PROMPT_TEMPLATE = """Code review for PR #{pr_number} ({pr_title}).
+File: {filename} ({file_status})
 
-Analyze the following pull request code changes and provide structured feedback.
+Return valid JSON only:
+{{"summary":"one sentence overall","findings":[{{"issue_type":"security","severity":"critical","file":"{filename}","explanation":"","recommendation":"","suggested_fix":""}}]}}
 
-Pull Request: #{pr_number} - {pr_title}
-File: {filename}
-Status: {file_status}
+issue_type: bug, security, performance, quality, readability, maintainability, best_practice, or refactor.
+severity: critical, high, medium, low, or info.
+Use empty findings array if no issues.
 
-```diff
-{patch}
-```
+Diff:
+{patch}"""
 
-Analyze for:
-- Potential bugs and logic errors
-- Security concerns
-- Code quality issues
-- Performance improvements
-- Readability improvements
-- Maintainability concerns
-- Best practice violations
-- Refactoring opportunities
-
-Respond with valid JSON only (no markdown fences) in this exact format:
-{{
-  "summary": "Brief overall assessment of this file's changes",
-  "findings": [
-    {{
-      "issue_type": "bug|security|performance|quality|readability|maintainability|best_practice|refactor",
-      "severity": "critical|high|medium|low|info",
-      "file": "{filename}",
-      "explanation": "What the issue is and why it matters",
-      "recommendation": "What should be done",
-      "suggested_fix": "Optional code snippet or concrete fix"
-    }}
-  ]
-}}
-
-If no issues are found, return an empty findings array with a positive summary.
-"""
+MAX_PATCH_CHARS = 6000
 
 
 class ReviewEngine:
@@ -63,15 +39,24 @@ class ReviewEngine:
         file_status: str,
         patch: str,
     ) -> tuple[str, list[ReviewFinding]]:
+        trimmed_patch = patch
+        if len(trimmed_patch) > MAX_PATCH_CHARS:
+            trimmed_patch = trimmed_patch[:MAX_PATCH_CHARS] + "\n... (diff truncated)"
+
         prompt = REVIEW_PROMPT_TEMPLATE.format(
             pr_number=pr.number,
             pr_title=pr.title,
             filename=filename,
             file_status=file_status,
-            patch=patch,
+            patch=trimmed_patch,
         )
 
-        logger.info("Sending diff for %s (PR #%d) to Ollama", filename, pr.number)
+        logger.info(
+            "Sending diff for %s (PR #%d) to Ollama — prompt %d chars",
+            filename,
+            pr.number,
+            len(prompt),
+        )
         raw_response = self.ollama.generate(prompt, json_mode=True)
         return self._parse_response(raw_response, filename)
 
@@ -92,12 +77,34 @@ class ReviewEngine:
             cleaned = fence_match.group(1)
         return json.loads(cleaned)
 
+    def _normalize_issue_type(self, raw: str) -> IssueType:
+        value = raw.lower().strip()
+        if "|" in value:
+            for part in value.split("|"):
+                part = part.strip()
+                try:
+                    return IssueType(part)
+                except ValueError:
+                    continue
+        return IssueType(value)
+
+    def _normalize_severity(self, raw: str) -> Severity:
+        value = raw.lower().strip()
+        if "|" in value:
+            for part in value.split("|"):
+                part = part.strip()
+                try:
+                    return Severity(part)
+                except ValueError:
+                    continue
+        return Severity(value)
+
     def _parse_findings(self, findings_data: list[dict[str, Any]], default_file: str) -> list[ReviewFinding]:
         findings: list[ReviewFinding] = []
         for item in findings_data:
             try:
-                issue_type = IssueType(item.get("issue_type", "quality"))
-                severity = Severity(item.get("severity", "info"))
+                issue_type = self._normalize_issue_type(str(item.get("issue_type", "quality")))
+                severity = self._normalize_severity(str(item.get("severity", "info")))
                 findings.append(
                     ReviewFinding(
                         issue_type=issue_type,
