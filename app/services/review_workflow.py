@@ -1,8 +1,10 @@
 from app.github.client import GitHubClient
 from app.models.config import Settings
-from app.models.review import ReviewResult
+from app.models.github import ChangedFile
+from app.models.review import ReviewFinding, ReviewResult
+from app.ollama.exceptions import OllamaError
 from app.services.review_engine import ReviewEngine
-from app.utils.diff_utils import chunk_patch
+from app.services.static_analyzer import analyze_files
 from app.utils.formatting import format_review_body
 from app.utils.logging import get_logger
 
@@ -27,88 +29,55 @@ class ReviewWorkflow:
         self.engine = review_engine
 
     def review_pull_request(self, pr_number: int) -> ReviewResult:
-        logger.info("Starting review workflow for PR #%d", pr_number)
+        logger.info("Starting fast review workflow for PR #%d", pr_number)
         pr = self.github.get_pull_request(pr_number)
         files = self.github.get_pull_request_files(pr_number)
 
-        files_reviewed: list[str] = []
-        files_skipped: list[str] = []
-        all_findings = []
-        summaries: list[str] = []
-        ollama_calls = 0
-        limit_notes: list[str] = []
-
         reviewable = [f for f in files if self._should_review_file(f.filename, f.patch)]
         skipped = [f for f in files if not self._should_review_file(f.filename, f.patch)]
-        files_skipped.extend(f.filename for f in skipped)
+        files_skipped = [f.filename for f in skipped]
 
         if len(reviewable) > self.settings.max_files_per_pr:
             excess = reviewable[self.settings.max_files_per_pr :]
             reviewable = reviewable[: self.settings.max_files_per_pr]
             files_skipped.extend(f.filename for f in excess)
-            limit_notes.append(
-                f"Review limited to first {self.settings.max_files_per_pr} files."
-            )
-            logger.warning("PR #%d has too many files; reviewing first %d", pr_number, self.settings.max_files_per_pr)
 
-        for changed_file in reviewable:
-            if ollama_calls >= self.settings.max_ollama_calls_per_pr:
-                files_skipped.append(changed_file.filename)
-                continue
+        # Phase 1: instant static security scan (< 1 second)
+        static_input = [(f.filename, f.patch) for f in reviewable if f.patch]
+        static_findings = analyze_files(static_input)
+        logger.info("Static scan found %d issue(s) for PR #%d", len(static_findings), pr_number)
 
-            if not changed_file.patch:
-                files_skipped.append(changed_file.filename)
-                continue
+        files_reviewed = [f.filename for f in reviewable if f.patch]
+        ai_summary = ""
+        ai_findings: list[ReviewFinding] = []
 
-            chunks = chunk_patch(changed_file.patch, self.settings.max_diff_chars_per_chunk)
-            if len(chunks) > self.settings.max_chunks_per_file:
-                chunks = chunks[: self.settings.max_chunks_per_file]
-                limit_notes.append(
-                    f"{changed_file.filename}: reviewed first {self.settings.max_chunks_per_file} diff chunks."
+        # Phase 2: optional single AI call (enhancement, bounded timeout)
+        if self.settings.enable_ai_enhancement and reviewable:
+            file_diffs = [
+                (f.filename, f.status, f.patch or "")
+                for f in reviewable
+                if f.patch
+            ]
+            try:
+                ai_summary, ai_findings = self.engine.analyze_pull_request(
+                    pr,
+                    file_diffs,
+                    timeout_seconds=self.settings.ollama_ai_timeout_seconds,
                 )
+                logger.info("AI enhancement found %d additional issue(s)", len(ai_findings))
+            except OllamaError as exc:
+                logger.warning("AI enhancement skipped for PR #%d: %s", pr_number, exc)
+                ai_summary = "AI deep analysis skipped (timeout or error). Results from instant static scan."
 
-            file_had_review = False
-            for chunk_index, chunk in enumerate(chunks):
-                if ollama_calls >= self.settings.max_ollama_calls_per_pr:
-                    limit_notes.append(
-                        f"Stopped after {self.settings.max_ollama_calls_per_pr} AI analysis calls."
-                    )
-                    break
+        all_findings = self._merge_findings(static_findings, ai_findings)
+        summary = self._build_summary(static_findings, ai_summary, all_findings)
 
-                logger.info(
-                    "Analyzing PR #%d file %s chunk %d/%d (call %d/%d)",
-                    pr_number,
-                    changed_file.filename,
-                    chunk_index + 1,
-                    len(chunks),
-                    ollama_calls + 1,
-                    self.settings.max_ollama_calls_per_pr,
-                )
-                summary, findings = self.engine.analyze_chunk(
-                    pr=pr,
-                    filename=changed_file.filename,
-                    file_status=changed_file.status,
-                    patch=chunk,
-                )
-                ollama_calls += 1
-                summaries.append(summary)
-                all_findings.extend(findings)
-                file_had_review = True
-
-            if file_had_review:
-                files_reviewed.append(changed_file.filename)
-            else:
-                files_skipped.append(changed_file.filename)
-
-        merged_summary = self.engine.merge_summaries(summaries)
-        if limit_notes:
-            merged_summary = f"{merged_summary} Note: {' '.join(limit_notes)}"
         if not files_reviewed:
-            merged_summary = "No reviewable file changes found in this pull request."
+            summary = "No reviewable file changes found in this pull request."
 
         result = ReviewResult(
             pr_number=pr_number,
-            summary=merged_summary,
+            summary=summary,
             findings=all_findings,
             files_reviewed=files_reviewed,
             files_skipped=files_skipped,
@@ -123,13 +92,48 @@ class ReviewWorkflow:
 
         result.github_review_id = review_response.get("id")
         result.github_review_url = review_response.get("html_url")
-        logger.info(
-            "Review posted for PR #%d (review id: %s, ollama_calls=%d)",
-            pr_number,
-            result.github_review_id,
-            ollama_calls,
-        )
+        logger.info("Review posted for PR #%d (findings=%d)", pr_number, len(all_findings))
         return result
+
+    def _build_summary(
+        self,
+        static_findings: list[ReviewFinding],
+        ai_summary: str,
+        all_findings: list[ReviewFinding],
+    ) -> str:
+        if static_findings and not ai_summary:
+            return (
+                f"Fast static scan completed — {len(static_findings)} issue(s) found. "
+                "Enable Ollama for optional AI-enhanced review."
+            )
+        if static_findings and ai_summary:
+            return self.engine.merge_summaries(
+                f"Fast static scan: {len(static_findings)} issue(s).",
+                ai_summary,
+            )
+        if ai_summary:
+            return ai_summary
+        if all_findings:
+            return f"Review completed with {len(all_findings)} finding(s)."
+        return "No issues found in this pull request."
+
+    def _merge_findings(
+        self,
+        static_findings: list[ReviewFinding],
+        ai_findings: list[ReviewFinding],
+    ) -> list[ReviewFinding]:
+        merged = list(static_findings)
+        seen = {self._finding_key(f) for f in static_findings}
+        for finding in ai_findings:
+            key = self._finding_key(finding)
+            if key not in seen:
+                merged.append(finding)
+                seen.add(key)
+        return merged
+
+    @staticmethod
+    def _finding_key(finding: ReviewFinding) -> str:
+        return f"{finding.file}:{finding.issue_type}:{finding.severity}:{finding.explanation[:80]}"
 
     def review_repository(self) -> list[ReviewResult]:
         logger.info("Reviewing all open pull requests")

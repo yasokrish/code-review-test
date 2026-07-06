@@ -7,68 +7,85 @@ from pydantic import ValidationError
 from app.models.github import PullRequest
 from app.models.review import IssueType, ReviewFinding, Severity
 from app.ollama.client import OllamaClient
+from app.ollama.exceptions import OllamaError
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-# Compact prompt — long templates cause phi3/mistral on CPU to exceed typical timeouts.
-REVIEW_PROMPT_TEMPLATE = """Code review for PR #{pr_number} ({pr_title}).
-File: {filename} ({file_status})
+# Ultra-compact single-call prompt for an entire PR.
+PR_REVIEW_PROMPT = """Review this pull request diff. Return JSON only:
+{{"summary":"one sentence","findings":[{{"issue_type":"security","severity":"critical","file":"path.py","explanation":"","recommendation":"","suggested_fix":""}}]}}
 
-Return valid JSON only:
-{{"summary":"one sentence overall","findings":[{{"issue_type":"security","severity":"critical","file":"{filename}","explanation":"","recommendation":"","suggested_fix":""}}]}}
+issue_type: bug, security, performance, quality, readability, maintainability, best_practice, refactor
+severity: critical, high, medium, low, info
+Return empty findings if clean.
 
-issue_type: bug, security, performance, quality, readability, maintainability, best_practice, or refactor.
-severity: critical, high, medium, low, or info.
-Use empty findings array if no issues.
+PR #{pr_number}: {pr_title}
 
-Diff:
-{patch}"""
+{combined_diff}"""
 
-MAX_PATCH_CHARS = 6000
+MAX_COMBINED_DIFF_CHARS = 3500
 
 
 class ReviewEngine:
     def __init__(self, ollama_client: OllamaClient):
         self.ollama = ollama_client
 
-    def analyze_chunk(
+    def analyze_pull_request(
         self,
         pr: PullRequest,
-        filename: str,
-        file_status: str,
-        patch: str,
+        file_diffs: list[tuple[str, str, str]],
+        timeout_seconds: int | None = None,
     ) -> tuple[str, list[ReviewFinding]]:
-        trimmed_patch = patch
-        if len(trimmed_patch) > MAX_PATCH_CHARS:
-            trimmed_patch = trimmed_patch[:MAX_PATCH_CHARS] + "\n... (diff truncated)"
-
-        prompt = REVIEW_PROMPT_TEMPLATE.format(
+        """One Ollama call for the whole PR. file_diffs: (filename, status, patch)."""
+        combined = self._build_combined_diff(file_diffs)
+        prompt = PR_REVIEW_PROMPT.format(
             pr_number=pr.number,
             pr_title=pr.title,
-            filename=filename,
-            file_status=file_status,
-            patch=trimmed_patch,
+            combined_diff=combined,
         )
 
         logger.info(
-            "Sending diff for %s (PR #%d) to Ollama — prompt %d chars",
-            filename,
+            "Single AI review for PR #%d — prompt %d chars, timeout=%ss",
             pr.number,
             len(prompt),
+            timeout_seconds or self.ollama.timeout,
         )
-        raw_response = self.ollama.generate(prompt, json_mode=True)
-        return self._parse_response(raw_response, filename)
+        try:
+            raw_response = self.ollama.generate(
+                prompt,
+                json_mode=True,
+                timeout_seconds=timeout_seconds,
+            )
+        except OllamaError:
+            raise
 
-    def _parse_response(self, raw: str, filename: str) -> tuple[str, list[ReviewFinding]]:
+        return self._parse_response(raw_response, default_file=file_diffs[0][0] if file_diffs else "")
+
+    def _build_combined_diff(self, file_diffs: list[tuple[str, str, str]]) -> str:
+        parts: list[str] = []
+        remaining = MAX_COMBINED_DIFF_CHARS
+        for filename, status, patch in file_diffs:
+            if not patch:
+                continue
+            header = f"### {filename} ({status})\n"
+            body = patch if len(patch) <= remaining - len(header) else patch[: max(0, remaining - len(header) - 20)] + "\n..."
+            block = header + body
+            parts.append(block)
+            remaining -= len(block)
+            if remaining <= 0:
+                break
+        return "\n\n".join(parts) if parts else "(no diff)"
+
+    def _parse_response(self, raw: str, default_file: str) -> tuple[str, list[ReviewFinding]]:
         try:
             data = self._extract_json(raw)
             summary = data.get("summary", "Review completed.")
-            findings = self._parse_findings(data.get("findings", []), filename)
+            findings = self._parse_findings(data.get("findings", []), default_file)
             return summary, findings
         except (json.JSONDecodeError, ValidationError, KeyError) as exc:
-            logger.warning("Failed to parse Ollama response, using fallback: %s", exc)
-            return self._fallback_result(raw, filename)
+            logger.warning("Failed to parse Ollama response: %s", exc)
+            return "AI review returned unstructured output.", []
 
     def _extract_json(self, raw: str) -> dict[str, Any]:
         cleaned = raw.strip()
@@ -81,9 +98,8 @@ class ReviewEngine:
         value = raw.lower().strip()
         if "|" in value:
             for part in value.split("|"):
-                part = part.strip()
                 try:
-                    return IssueType(part)
+                    return IssueType(part.strip())
                 except ValueError:
                     continue
         return IssueType(value)
@@ -92,9 +108,8 @@ class ReviewEngine:
         value = raw.lower().strip()
         if "|" in value:
             for part in value.split("|"):
-                part = part.strip()
                 try:
-                    return Severity(part)
+                    return Severity(part.strip())
                 except ValueError:
                     continue
         return Severity(value)
@@ -119,25 +134,6 @@ class ReviewEngine:
                 logger.warning("Skipping invalid finding: %s", exc)
         return findings
 
-    def _fallback_result(self, raw: str, filename: str) -> tuple[str, list[ReviewFinding]]:
-        return (
-            "AI review completed with unstructured response.",
-            [
-                ReviewFinding(
-                    issue_type=IssueType.QUALITY,
-                    severity=Severity.INFO,
-                    file=filename,
-                    explanation=raw[:2000],
-                    recommendation="Review the AI output manually.",
-                    suggested_fix="",
-                )
-            ],
-        )
-
-    def merge_summaries(self, summaries: list[str]) -> str:
-        if not summaries:
-            return "No changes to review."
-        if len(summaries) == 1:
-            return summaries[0]
-        unique = list(dict.fromkeys(summaries))
-        return " ".join(unique)
+    def merge_summaries(self, static_summary: str, ai_summary: str) -> str:
+        parts = [s for s in (static_summary, ai_summary) if s and s.strip()]
+        return " ".join(parts) if parts else "Review completed."

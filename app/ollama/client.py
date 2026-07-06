@@ -49,7 +49,8 @@ class OllamaClient:
         except requests.RequestException as exc:
             logger.warning("Ollama warmup failed: %s", exc)
 
-    def generate(self, prompt: str, json_mode: bool = True) -> str:
+    def generate(self, prompt: str, json_mode: bool = True, timeout_seconds: int | None = None) -> str:
+        read_timeout = float(timeout_seconds if timeout_seconds is not None else self.timeout)
         url = f"{self.base_url}/api/generate"
         payload: dict[str, Any] = {
             "model": self.model,
@@ -68,13 +69,15 @@ class OllamaClient:
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                response = requests.post(url, json=payload, timeout=self._request_timeout())
+                response = requests.post(
+                    url,
+                    json=payload,
+                    timeout=(15.0, read_timeout),
+                )
                 return self._parse_response(response)
             except requests.Timeout as exc:
                 raise OllamaTimeoutError(
-                    f"Ollama request timed out after {self.timeout}s. "
-                    "Ensure Ollama is running, increase OLLAMA_TIMEOUT_SECONDS in .env, "
-                    "or use a faster model (e.g. phi3:mini with num_predict capped)."
+                    f"Ollama request timed out after {int(read_timeout)}s."
                 ) from exc
             except requests.ConnectionError as exc:
                 last_error = OllamaConnectionError(f"Cannot connect to Ollama at {self.base_url}: {exc}")

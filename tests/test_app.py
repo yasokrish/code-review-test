@@ -104,7 +104,10 @@ def test_review_engine_parses_json():
 
     engine = ReviewEngine(mock_ollama)
     pr = PullRequest(number=1, title="Test PR", state="open", html_url="http://example.com", head_sha="abc123")
-    summary, findings = engine.analyze_chunk(pr, "test.py", "modified", "+print('hello')")
+    summary, findings = engine.analyze_pull_request(
+        pr,
+        [("test.py", "modified", "+print('hello')")],
+    )
 
     assert summary == "Good changes"
     assert len(findings) == 1
