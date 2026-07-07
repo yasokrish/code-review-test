@@ -35,6 +35,9 @@ export const listPullRequestsWithConfig = (config: RepositoryConfig) =>
 export const reviewPullRequestWithConfig = (request: ReviewPRRequest) =>
   reviewApi.post<ReviewResult>("/review/pr", request).then((r) => r.data);
 
+export const getReviewStatus = (request: ReviewPRRequest) =>
+  api.post<ReviewResult>("/review/pr/status", request).then((r) => r.data);
+
 // Legacy env-based endpoints (optional fallback)
 export const getRepositoryInfo = () =>
   api.get<RepositoryInfo>("/repository/info").then((r) => r.data);

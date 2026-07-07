@@ -38,6 +38,26 @@ export function saveReviewToHistory(result: ReviewResult, repository: string): R
   return entry;
 }
 
+export function updateReviewInHistory(id: string, result: ReviewResult): ReviewHistoryEntry | null {
+  const history = loadReviewHistory();
+  const index = history.findIndex((h) => h.id === id);
+  if (index < 0) return null;
+
+  const existing = history[index];
+  const updated: ReviewHistoryEntry = {
+    ...existing,
+    summary: result.summary,
+    severityCounts: countBySeverity(result.findings),
+    issueTypeCounts: countByIssueType(result.findings),
+    scores: computeScores(result),
+    github_review_url: result.github_review_url ?? existing.github_review_url,
+    result,
+  };
+  history[index] = updated;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+  return updated;
+}
+
 export function getReviewById(id: string): ReviewHistoryEntry | null {
   return loadReviewHistory().find((h) => h.id === id) ?? null;
 }

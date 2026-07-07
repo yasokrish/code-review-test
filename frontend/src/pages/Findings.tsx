@@ -1,8 +1,11 @@
+import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { motion } from "framer-motion";
-import { getReviewById } from "@/lib/storage";
+import { getReviewById, updateReviewInHistory } from "@/lib/storage";
 import { computeScores, countBySeverity, countByIssueType } from "@/lib/scores";
+import { useRepositoryContext } from "@/context/RepositoryContext";
+import { getReviewStatus } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { ReviewSummary } from "@/components/review/ReviewSummary";
 import { FindingsList } from "@/components/review/FindingsList";
@@ -13,11 +16,39 @@ import { SeverityStats } from "@/components/dashboard/SeverityStats";
 import { SeverityPieChart } from "@/components/charts/SeverityPieChart";
 import { SeverityBarChart } from "@/components/charts/SeverityBarChart";
 import { EmptyState } from "@/components/common/EmptyState";
+import type { ReviewHistoryEntry } from "@/api/types";
 
 export function Findings() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const entry = id ? getReviewById(id) : null;
+  const { credentials } = useRepositoryContext();
+  const [entry, setEntry] = useState<ReviewHistoryEntry | null>(id ? getReviewById(id) : null);
+
+  useEffect(() => {
+    if (!id) return;
+    setEntry(getReviewById(id));
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || !credentials || !entry || entry.result.ai_status !== "enhancing") return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const enhanced = await getReviewStatus({
+          ...credentials,
+          pr_number: entry.result.pr_number,
+        });
+        if (enhanced.ai_status === "complete") {
+          const updated = updateReviewInHistory(id, enhanced);
+          if (updated) setEntry(updated);
+        }
+      } catch {
+        // Static results remain visible while AI runs
+      }
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [id, credentials, entry]);
 
   if (!entry) {
     return (
@@ -35,6 +66,7 @@ export function Findings() {
   const scores = computeScores(result);
   const severityCounts = countBySeverity(result.findings);
   const issueTypeCounts = countByIssueType(result.findings);
+  const aiEnhancing = result.ai_status === "enhancing";
 
   return (
     <motion.div
@@ -54,6 +86,13 @@ export function Findings() {
           <p className="text-sm text-slate-500">{entry.repository}</p>
         </div>
       </div>
+
+      {aiEnhancing && (
+        <div className="flex items-center gap-3 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-sm text-cyan-100">
+          <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+          AI production review running — findings update automatically when complete.
+        </div>
+      )}
 
       <GitHubReviewLink url={result.github_review_url} />
       <ReviewSummary summary={result.summary} prNumber={result.pr_number} />

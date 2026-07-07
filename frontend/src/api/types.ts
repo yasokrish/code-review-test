@@ -28,10 +28,15 @@ export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export interface ReviewFinding {
   issue_type: IssueType;
   severity: Severity;
+  category?: string;
   file: string;
+  line?: number | null;
   explanation: string;
+  impact?: string;
+  production_risk?: string;
   recommendation: string;
   suggested_fix: string;
+  confidence?: string;
 }
 
 export interface ReviewResult {
@@ -40,6 +45,10 @@ export interface ReviewResult {
   findings: ReviewFinding[];
   files_reviewed: string[];
   files_skipped: string[];
+  overall_risk?: string;
+  issue_counts?: Record<string, number>;
+  categories_checked?: string[];
+  ai_status?: "complete" | "enhancing" | "skipped" | "failed";
   github_review_id?: number | null;
   github_review_url?: string | null;
 }

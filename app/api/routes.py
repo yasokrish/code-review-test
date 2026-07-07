@@ -22,6 +22,7 @@ from app.models.repository import (
 from app.models.review import ReviewResult
 from app.ollama.client import OllamaClient
 from app.ollama.exceptions import OllamaError
+from app.services.review_store import get_snapshot, review_key, set_result, set_status
 from app.services.webhook_service import WebhookService
 from app.utils.logging import get_logger
 
@@ -114,7 +115,10 @@ def list_repository_pull_requests(config: RepositoryConfig) -> list[PullRequest]
 
 
 @router.post("/review/pr", response_model=ReviewResult)
-def review_pull_request_with_config(request: ReviewPRRequest) -> ReviewResult:
+def review_pull_request_with_config(
+    request: ReviewPRRequest,
+    background_tasks: BackgroundTasks,
+) -> ReviewResult:
     logger.info(
         "Dynamic review triggered for PR #%d on %s/%s",
         request.pr_number,
@@ -122,9 +126,19 @@ def review_pull_request_with_config(request: ReviewPRRequest) -> ReviewResult:
         request.repository,
     )
     try:
+        settings = get_settings()
         github = create_github_client(request)
         workflow = create_review_workflow(github)
-        return workflow.review_pull_request(request.pr_number)
+
+        defer_ai = settings.realtime_review_mode and settings.enable_ai_enhancement
+        result = workflow.review_pull_request(request.pr_number, defer_ai=defer_ai)
+
+        if defer_ai and result.ai_status == "enhancing":
+            key = review_key(request.owner, request.repository, request.pr_number)
+            set_result(key, result, status="enhancing")
+            background_tasks.add_task(_run_background_ai_review, request, result)
+
+        return result
     except GitHubNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except GitHubAuthError as exc:
@@ -133,6 +147,32 @@ def review_pull_request_with_config(request: ReviewPRRequest) -> ReviewResult:
         raise _github_http_exception(exc) from exc
     except OllamaError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/review/pr/status", response_model=ReviewResult)
+def get_review_status(request: ReviewPRRequest) -> ReviewResult:
+    """Poll for AI-enhanced review after real-time instant scan."""
+    key = review_key(request.owner, request.repository, request.pr_number)
+    status, result = get_snapshot(key)
+    if result is None:
+        raise HTTPException(status_code=404, detail="No active review session for this PR")
+    if status == "failed":
+        raise HTTPException(status_code=503, detail="AI enhancement failed. Static scan results are still valid.")
+    return result
+
+
+def _run_background_ai_review(request: ReviewPRRequest, base: ReviewResult) -> None:
+    key = review_key(request.owner, request.repository, request.pr_number)
+    try:
+        set_status(key, "enhancing")
+        github = create_github_client(request)
+        workflow = create_review_workflow(github)
+        enhanced = workflow.enhance_pull_request(request.pr_number, base)
+        set_result(key, enhanced, status="complete")
+        logger.info("Background AI review complete for PR #%d", request.pr_number)
+    except Exception as exc:
+        logger.error("Background AI review failed for PR #%d: %s", request.pr_number, exc, exc_info=True)
+        set_status(key, "failed")
 
 
 # --- Legacy env-based endpoints (optional .env GitHub config; not used by dynamic frontend) ---

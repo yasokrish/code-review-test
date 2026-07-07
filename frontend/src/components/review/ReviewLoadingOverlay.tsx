@@ -1,40 +1,35 @@
 import { useEffect, useState } from "react";
-import { Brain, Loader2, Zap } from "lucide-react";
+import { Brain, CheckCircle2, Loader2, Zap } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 
 interface ReviewLoadingOverlayProps {
   visible: boolean;
+  phase?: "scanning" | "ready" | "enhancing";
 }
 
-const STEPS = [
-  {
+const PHASES = {
+  scanning: {
     icon: Zap,
-    title: "Running instant security scan...",
-    detail: "Checking diffs for command injection, secrets, and common vulnerabilities.",
+    title: "Running real-time security scan...",
+    detail: "Analyzing your PR diff instantly. Results appear in seconds.",
   },
-  {
+  ready: {
+    icon: CheckCircle2,
+    title: "Results ready!",
+    detail: "Opening findings. AI continues analyzing in the background.",
+  },
+  enhancing: {
     icon: Brain,
-    title: "Enhancing with local AI...",
-    detail: "One quick Ollama pass to catch additional issues. Static results are already ready.",
+    title: "AI deepening the review...",
+    detail: "Full 40-category production analysis running. Findings update automatically.",
   },
-];
+};
 
-export function ReviewLoadingOverlay({ visible }: ReviewLoadingOverlayProps) {
-  const [step, setStep] = useState(0);
-
-  useEffect(() => {
-    if (!visible) {
-      setStep(0);
-      return;
-    }
-    const timer = window.setTimeout(() => setStep(1), 2500);
-    return () => window.clearTimeout(timer);
-  }, [visible]);
+export function ReviewLoadingOverlay({ visible, phase = "scanning" }: ReviewLoadingOverlayProps) {
+  const current = PHASES[phase];
+  const Icon = current.icon;
 
   if (!visible) return null;
-
-  const current = STEPS[step];
-  const Icon = current.icon;
 
   return (
     <motion.div
@@ -45,15 +40,19 @@ export function ReviewLoadingOverlay({ visible }: ReviewLoadingOverlayProps) {
     >
       <div className="glass-card mx-4 max-w-md p-8 text-center">
         <div className="relative mx-auto mb-6 flex h-20 w-20 items-center justify-center">
-          <div className="absolute inset-0 animate-ping rounded-full bg-cyan-500/20" />
+          {phase === "scanning" && (
+            <div className="absolute inset-0 animate-ping rounded-full bg-cyan-500/20" />
+          )}
           <div className="relative flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-cyan-500/30 to-violet-500/30">
             <Icon className="h-8 w-8 text-cyan-300" />
           </div>
         </div>
-        <Loader2 className="mx-auto mb-4 h-6 w-6 animate-spin text-cyan-400" />
+        {phase === "scanning" && (
+          <Loader2 className="mx-auto mb-4 h-6 w-6 animate-spin text-cyan-400" />
+        )}
         <AnimatePresence mode="wait">
           <motion.div
-            key={step}
+            key={phase}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
@@ -62,16 +61,6 @@ export function ReviewLoadingOverlay({ visible }: ReviewLoadingOverlayProps) {
             <p className="mt-2 text-sm text-slate-400">{current.detail}</p>
           </motion.div>
         </AnimatePresence>
-        <div className="mt-6 flex justify-center gap-2">
-          {STEPS.map((_, i) => (
-            <span
-              key={i}
-              className={`h-1.5 w-8 rounded-full transition-colors ${
-                i <= step ? "bg-cyan-400" : "bg-white/10"
-              }`}
-            />
-          ))}
-        </div>
       </div>
     </motion.div>
   );

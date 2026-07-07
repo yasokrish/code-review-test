@@ -70,12 +70,19 @@ def test_format_review_body():
     result = ReviewResult(
         pr_number=1,
         summary="Looks good overall.",
+        overall_risk="HIGH",
+        issue_counts={"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0},
+        categories_checked=["Security", "SQL Injection"],
         findings=[
             ReviewFinding(
                 issue_type=IssueType.BUG,
                 severity=Severity.HIGH,
+                category="Logic Bugs",
                 file="app/main.py",
+                line=42,
                 explanation="Potential null reference",
+                impact="Users may see 500 errors.",
+                production_risk="Outage risk under load.",
                 recommendation="Add null check",
                 suggested_fix="if x is not None:",
             )
@@ -84,7 +91,9 @@ def test_format_review_body():
     )
     body = format_review_body(result)
     assert "AI Code Review" in body
+    assert "Overall Risk" in body
     assert "Potential null reference" in body
+    assert "Production Risk" in body
     assert "HIGH" in body
 
 
@@ -107,7 +116,7 @@ def test_review_engine_parses_json():
     summary, findings = engine.analyze_pull_request(
         pr,
         [("test.py", "modified", "+print('hello')")],
-    )
+    )[:2]
 
     assert summary == "Good changes"
     assert len(findings) == 1
@@ -246,7 +255,7 @@ def test_review_pr_with_config_endpoint(mock_create_client, mock_create_workflow
     )
     assert response.status_code == 200
     assert response.json()["pr_number"] == 12
-    mock_workflow.review_pull_request.assert_called_once_with(12)
+    mock_workflow.review_pull_request.assert_called_once_with(12, defer_ai=True)
 
 
 @patch("app.api.routes.create_github_client")

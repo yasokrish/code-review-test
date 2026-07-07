@@ -28,7 +28,7 @@ export function Dashboard() {
     error: prsError,
     refresh: refreshPrs,
   } = usePullRequests();
-  const { result, loading: reviewLoading, error: reviewError, runReview, clearError } =
+  const { result, loading: reviewLoading, loadingPhase, error: reviewError, runReview, clearError } =
     useReview();
   const { history, refresh: refreshHistory } = useReviewHistory();
 
@@ -72,7 +72,7 @@ export function Dashboard() {
 
   return (
     <>
-      <ReviewLoadingOverlay visible={reviewLoading} />
+      <ReviewLoadingOverlay visible={reviewLoading} phase={loadingPhase} />
 
       <div className="mx-auto max-w-7xl space-y-6">
         {health?.status === "degraded" && (

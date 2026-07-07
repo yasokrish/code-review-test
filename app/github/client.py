@@ -1,5 +1,7 @@
+import base64
 import time
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -140,8 +142,37 @@ class GitHubClient:
 
     def get_pull_request_files(self, pr_number: int) -> list[ChangedFile]:
         logger.info("Fetching changed files for PR #%d", pr_number)
-        data = self._request("GET", f"{self._repo_url}/pulls/{pr_number}/files")
-        return [ChangedFile.from_api(f) for f in data]
+        files: list[ChangedFile] = []
+        page = 1
+        while True:
+            data = self._request(
+                "GET",
+                f"{self._repo_url}/pulls/{pr_number}/files",
+                params={"per_page": 100, "page": page},
+            )
+            if not data:
+                break
+            files.extend(ChangedFile.from_api(f) for f in data)
+            if len(data) < 100:
+                break
+            page += 1
+        logger.info("Fetched %d changed file(s) for PR #%d", len(files), pr_number)
+        return files
+
+    def get_file_content(self, path: str, ref: str) -> str:
+        """Fetch raw file text at a ref (used when GitHub omits patch on large PRs)."""
+        encoded = quote(path, safe="/")
+        data = self._request(
+            "GET",
+            f"{self._repo_url}/contents/{encoded}",
+            params={"ref": ref},
+        )
+        if isinstance(data, list):
+            raise GitHubError(f"Path is a directory, not a file: {path}", status_code=422)
+        content = data.get("content", "")
+        if data.get("encoding") == "base64":
+            return base64.b64decode(content).decode("utf-8", errors="replace")
+        return str(content)
 
     def create_pull_request_review(
         self,

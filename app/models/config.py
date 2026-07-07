@@ -27,10 +27,11 @@ class Settings(BaseSettings):
     ollama_num_predict: int = Field(default=256, alias="OLLAMA_NUM_PREDICT")
     ollama_num_ctx: int = Field(default=2048, alias="OLLAMA_NUM_CTX")
     ollama_ai_timeout_seconds: int = Field(default=120, alias="OLLAMA_AI_TIMEOUT_SECONDS")
-    enable_ai_enhancement: bool = Field(default=False, alias="ENABLE_AI_ENHANCEMENT")
+    enable_ai_enhancement: bool = Field(default=True, alias="ENABLE_AI_ENHANCEMENT")
+    realtime_review_mode: bool = Field(default=True, alias="REALTIME_REVIEW_MODE")
 
     max_diff_chars_per_chunk: int = Field(default=8000, alias="MAX_DIFF_CHARS_PER_CHUNK")
-    max_files_per_pr: int = Field(default=10, alias="MAX_FILES_PER_PR")
+    max_files_per_pr: int = Field(default=30, alias="MAX_FILES_PER_PR")
 
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
