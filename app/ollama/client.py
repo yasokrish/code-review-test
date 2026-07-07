@@ -22,13 +22,46 @@ class OllamaClient:
         self.model = settings.ollama_model
         self.timeout = settings.ollama_timeout_seconds
         self.max_retries = settings.ollama_max_retries
+        self.num_predict = settings.ollama_num_predict
+        self.num_ctx = settings.ollama_num_ctx
 
-    def generate(self, prompt: str, json_mode: bool = True) -> str:
+    def _request_timeout(self) -> tuple[float, float]:
+        """(connect seconds, read seconds) for requests."""
+        return (15.0, float(self.timeout))
+
+    def warmup(self) -> None:
+        """Load the model into memory so the first review is faster."""
+        url = f"{self.base_url}/api/generate"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": "ok",
+            "stream": False,
+            "keep_alive": "30m",
+            "options": {"num_predict": 1, "num_ctx": 512},
+        }
+        logger.info("Warming up Ollama model %s", self.model)
+        try:
+            response = requests.post(url, json=payload, timeout=(15.0, 300.0))
+            if response.ok:
+                logger.info("Ollama model %s warmed up", self.model)
+            else:
+                logger.warning("Ollama warmup returned %s", response.status_code)
+        except requests.RequestException as exc:
+            logger.warning("Ollama warmup failed: %s", exc)
+
+    def generate(self, prompt: str, json_mode: bool = True, timeout_seconds: int | None = None) -> str:
+        read_timeout = float(timeout_seconds if timeout_seconds is not None else self.timeout)
         url = f"{self.base_url}/api/generate"
         payload: dict[str, Any] = {
             "model": self.model,
             "prompt": prompt,
             "stream": False,
+            "keep_alive": "30m",
+            "options": {
+                "num_predict": self.num_predict,
+                "num_ctx": self.num_ctx,
+                "temperature": 0.1,
+            },
         }
         if json_mode:
             payload["format"] = "json"
@@ -36,11 +69,16 @@ class OllamaClient:
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                response = requests.post(url, json=payload, timeout=self.timeout)
+                response = requests.post(
+                    url,
+                    json=payload,
+                    timeout=(15.0, read_timeout),
+                )
                 return self._parse_response(response)
             except requests.Timeout as exc:
-                last_error = OllamaTimeoutError(f"Ollama request timed out after {self.timeout}s")
-                logger.warning("Ollama timeout (attempt %d): %s", attempt + 1, exc)
+                raise OllamaTimeoutError(
+                    f"Ollama request timed out after {int(read_timeout)}s."
+                ) from exc
             except requests.ConnectionError as exc:
                 last_error = OllamaConnectionError(f"Cannot connect to Ollama at {self.base_url}: {exc}")
                 logger.warning("Ollama connection error (attempt %d): %s", attempt + 1, exc)
@@ -84,7 +122,11 @@ class OllamaClient:
     def is_model_available(self) -> bool:
         try:
             tags = self.check_health()
-            models = [m.get("name", "").split(":")[0] for m in tags.get("models", [])]
-            return self.model.split(":")[0] in models
+            model_base = self.model.split(":")[0]
+            for m in tags.get("models", []):
+                name = m.get("name", "")
+                if name == self.model or name.split(":")[0] == model_base:
+                    return True
+            return False
         except OllamaError:
             return False

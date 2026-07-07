@@ -35,10 +35,15 @@ SEVERITY_ORDER = {
 class ReviewFinding(BaseModel):
     issue_type: IssueType
     severity: Severity
+    category: str = ""
     file: str = ""
+    line: Optional[int] = None
     explanation: str
+    impact: str = ""
+    production_risk: str = ""
     recommendation: str
     suggested_fix: str = ""
+    confidence: str = "confirmed"
 
 
 class ReviewResult(BaseModel):
@@ -47,5 +52,9 @@ class ReviewResult(BaseModel):
     findings: list[ReviewFinding] = Field(default_factory=list)
     files_reviewed: list[str] = Field(default_factory=list)
     files_skipped: list[str] = Field(default_factory=list)
+    overall_risk: str = "LOW"
+    issue_counts: dict[str, int] = Field(default_factory=dict)
+    categories_checked: list[str] = Field(default_factory=list)
+    ai_status: str = "complete"
     github_review_id: Optional[int] = None
     github_review_url: Optional[str] = None
